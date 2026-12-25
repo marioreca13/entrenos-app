@@ -1,0 +1,131 @@
+/* Guarda los datos en este dispositivo (localStorage) y añade la copia de seguridad.
+   Ofrece a la app la misma interfaz de datos que usa dentro de Claude. */
+(function(){
+"use strict";
+const K="entrenos.datos",COLS=["rutinas","entrenos","ejercicios","app"];
+const leer=()=>{const t=localStorage.getItem(K);return t?JSON.parse(t):null;};
+const guardar=d=>{try{localStorage.setItem(K,JSON.stringify(d));}catch(_){throw {code:"quota_exceeded"};}};
+const separar=p=>{const i=p.indexOf("/");return [p.slice(0,i),p.slice(i+1)];};
+let datos=null,roto=false;
+try{datos=leer();}catch(_){roto=true;}
+async function cargar(){
+  if(roto) throw {code:"unavailable"};
+  if(datos) return;
+  const n={rutinas:{},entrenos:{},ejercicios:{},app:{}};guardar(n);datos=n;
+}
+let listo=null;const abrir=()=>listo||(listo=cargar().catch(e=>{listo=null;throw e;}));
+async function cambiar(p,v){
+  await abrir();const [c,id]=separar(p),n={...datos,[c]:{...datos[c]}};
+  if(v) n[c][id]=JSON.parse(JSON.stringify(v));else delete n[c][id];
+  guardar(n);datos=n;
+}
+const db={
+  doc:p=>({set:v=>cambiar(p,v),delete:()=>cambiar(p,null)}),
+  collection:c=>({onSnapshot(ok,mal){abrir().then(()=>ok({docs:Object.entries(datos[c]||{}).map(([id,v])=>({id,data:()=>v})),metadata:{fromCache:false}}),mal);return()=>{};}})
+};
+window.claude={use:async n=>n==="db"?db:null};
+
+const instalada=()=>navigator.standalone===true||matchMedia("(display-mode: standalone)").matches;
+const iphone=/iPhone|iPad/.test(navigator.userAgent);
+const obj=x=>x&&typeof x==="object"&&!Array.isArray(x);
+/* devuelve los datos limpios de una copia, o null si el archivo no es una copia válida */
+function revisar(t){
+  let j;try{j=JSON.parse(t);}catch(_){return null;}
+  if(!obj(j)||j.app!=="entrenos"||!obj(j.datos)) return null;
+  const o={};
+  for(const c of COLS){o[c]={};if(j.datos[c]===undefined) continue;if(!obj(j.datos[c])) return null;
+    for(const [id,v] of Object.entries(j.datos[c])){
+      if(!obj(v)||id.includes("/")||id==="__proto__") return null;
+      if((c==="rutinas"||c==="entrenos")&&(!Array.isArray(v.ejercicios)||!v.ejercicios.every(obj))) return null;
+      if(c==="entrenos"&&!v.ejercicios.every(e=>Array.isArray(e.series)&&e.series.every(obj))) return null;
+      if(!(c==="app"&&id==="activo")) o[c][id]=v;}}
+  return o;
+}
+/* ---------- copias cifradas: la clave sale de la contraseña (PBKDF2) y cifra con AES-GCM ---------- */
+const VUELTAS=600000;
+const a64=b=>{let x="";for(const n of new Uint8Array(b)) x+=String.fromCharCode(n);return btoa(x);};
+const de64=x=>Uint8Array.from(atob(x),q=>q.charCodeAt(0));
+async function clave(pw,sal,n){
+  const k=await crypto.subtle.importKey("raw",new TextEncoder().encode(pw.normalize("NFC")),"PBKDF2",false,["deriveKey"]);
+  return crypto.subtle.deriveKey({name:"PBKDF2",hash:"SHA-256",salt:sal,iterations:n},k,{name:"AES-GCM",length:256},false,["encrypt","decrypt"]);
+}
+async function cifrar(txt,pw){
+  const sal=crypto.getRandomValues(new Uint8Array(16)),iv=crypto.getRandomValues(new Uint8Array(12));
+  const d=await crypto.subtle.encrypt({name:"AES-GCM",iv},await clave(pw,sal,VUELTAS),new TextEncoder().encode(txt));
+  return JSON.stringify({app:"entrenos",version:2,cifrado:"AES-GCM",vueltas:VUELTAS,sal:a64(sal),iv:a64(iv),datos:a64(d)});
+}
+async function descifrar(j,pw){
+  const d=await crypto.subtle.decrypt({name:"AES-GCM",iv:de64(j.iv)},await clave(pw,de64(j.sal),j.vueltas),de64(j.datos));
+  return new TextDecoder().decode(d);
+}
+/* si el archivo está cifrado devuelve su sobre; si no, null */
+function sobre(t){
+  let j;try{j=JSON.parse(t);}catch(_){return null;}
+  return obj(j)&&j.app==="entrenos"&&j.cifrado==="AES-GCM"&&[j.sal,j.iv,j.datos].every(x=>typeof x==="string")&&Number.isInteger(j.vueltas)&&j.vueltas>0&&j.vueltas<=5000000?j:null;
+}
+const campo=(h,id,txt,nuevo)=>h("label",{class:"f"},txt,h("input",{id,type:"password",autocomplete:nuevo?"new-password":"current-password",autocapitalize:"off",autocorrect:"off",spellcheck:"false"}));
+const val=id=>document.getElementById(id).value;
+const di=(p,t)=>{p.textContent=t;p.hidden=!t;};
+function copiar({h,hoja,toast},alAcabar){
+  const mal=h("p",{class:"small",role:"alert",style:"color:var(--bad)",hidden:true});
+  const cerrar=hoja("Guardar una copia",h("p",{},"Elige una contraseña para que nadie más pueda leer el archivo. Si la olvidas, la copia no se puede abrir: guárdala en Contraseñas."),
+    campo(h,"pw1","Contraseña (8 caracteres o más)",true),campo(h,"pw2","Repite la contraseña",true),mal,
+    h("button",{class:"btn cta w",type:"button",id:"cifrar",onclick:async e=>{
+      const b=e.currentTarget,p=val("pw1");
+      if(p.length<8) return di(mal,"Usa al menos 8 caracteres.");
+      if(p!==val("pw2")) return di(mal,"Las dos contraseñas no son iguales.");
+      di(mal,"");b.disabled=true;b.textContent="Preparando…";
+      let f;
+      try{
+        await abrir();const app={...datos.app};delete app.activo;
+        const hoy=new Date(),dia=hoy.getFullYear()+"-"+String(hoy.getMonth()+1).padStart(2,"0")+"-"+String(hoy.getDate()).padStart(2,"0");
+        f=new File([await cifrar(JSON.stringify({app:"entrenos",version:1,fecha:hoy.toISOString(),datos:{...datos,app}}),p)],"entrenos-copia-"+dia+".json",{type:"application/json"});
+      }catch(_){b.disabled=false;b.textContent="Crear copia";return di(mal,"No he podido crear la copia. Prueba otra vez.");}
+      cerrar();
+      const fin=hoja("Copia lista",h("p",{},"Guárdala fuera del móvil o en Archivos, dentro de iCloud Drive."),
+        h("button",{class:"btn cta w",type:"button",id:"guardarfich",onclick:async()=>{
+          try{
+            if(iphone&&navigator.canShare&&navigator.canShare({files:[f]})) await navigator.share({files:[f]});
+            else{const a=document.createElement("a");a.href=URL.createObjectURL(f);a.download=f.name;document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(a.href),60000);}
+          }catch(e){if(!e||e.name!=="AbortError") toast("No he podido guardar el archivo. Prueba otra vez.");return;}
+          try{localStorage.setItem("entrenos.copia",String(Date.now()));}catch(_){}
+          fin();alAcabar();}},"Guardar archivo"));
+    }},"Crear copia"));
+}
+function confirmar({h,hoja,toast},n){
+  const cu=Object.keys(n.entrenos).length,ru=Object.keys(n.rutinas).length;
+  const cerrar=hoja("Recuperar copia",h("p",{},"La copia tiene "+cu+(cu===1?" entreno":" entrenos")+" y "+ru+(ru===1?" rutina":" rutinas")+". Se añaden a lo que ya hay en este móvil. Si algo está en los dos sitios, se queda lo de la copia."),
+    h("button",{class:"btn cta w",type:"button",id:"recuperar",onclick:async()=>{
+      try{await abrir();const m={};for(const c of COLS) m[c]={...datos[c],...n[c]};guardar(m);datos=m;}catch(_){cerrar();toast("No he podido recuperar la copia. No he cambiado nada.");return;}
+      location.reload();}},"Recuperar"));
+}
+function recuperar(u,t){
+  const {h,hoja}=u,no=()=>hoja("No sirve este archivo",h("p",{},"No es una copia de Entrenos o está dañada. No he cambiado nada."));
+  const j=sobre(t);
+  if(!j){const n=revisar(t);return n?confirmar(u,n):no();}
+  const mal=h("p",{class:"small",role:"alert",style:"color:var(--bad)",hidden:true});
+  const cerrar=hoja("Contraseña de la copia",campo(h,"pw0","La que pusiste al guardarla",false),mal,
+    h("button",{class:"btn cta w",type:"button",id:"descifrar",onclick:async e=>{
+      const b=e.currentTarget;b.disabled=true;di(mal,"");
+      let x;try{x=await descifrar(j,val("pw0"));}catch(_){b.disabled=false;return di(mal,"La contraseña no es correcta o el archivo está dañado.");}
+      cerrar();const n=revisar(x);n?confirmar(u,n):no();}},"Abrir copia"));
+}
+window.entrenosLocal={
+  aviso:()=>iphone&&!instalada()?"Antes de apuntar nada, toca Compartir y «Añadir a pantalla de inicio». Safari y el icono guardan los datos por separado.":"",
+  ajustes(u){
+    const {h}=u;
+    const cuando=()=>{const t=+localStorage.getItem("entrenos.copia");return t?"Última copia: "+new Date(t).toLocaleDateString("es-ES",{day:"numeric",month:"long",year:"numeric"})+".":"Todavía no has hecho ninguna copia.";};
+    const p=h("p",{class:"small muted",id:"ucopia"},cuando());
+    const fich=h("input",{type:"file",id:"fcopia",accept:".json,application/json",hidden:true,onchange:async e=>{
+      const f=e.target.files[0];e.target.value="";if(!f) return;
+      recuperar(u,await f.text().catch(()=>""));
+    }});
+    return [h("h3",{style:"margin-top:8px"},"Copia de seguridad"),
+      h("p",{class:"small muted"},"Tus entrenos solo están en este móvil. Haz una copia de vez en cuando y guárdala en Archivos."),p,
+      h("button",{class:"btn w",type:"button",id:"copiar",onclick:()=>copiar(u,()=>{p.textContent=cuando();})},"Guardar una copia"),
+      h("button",{class:"btn w",type:"button",onclick:()=>fich.click()},"Recuperar una copia"),fich];
+  }
+};
+if(navigator.storage&&navigator.storage.persist) navigator.storage.persist().catch(()=>{});
+if("serviceWorker" in navigator) addEventListener("load",()=>navigator.serviceWorker.register("sw.js").catch(()=>{}));
+})();
