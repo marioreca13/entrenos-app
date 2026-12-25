@@ -12,8 +12,12 @@ let datos=null,roto=false;
 try{datos=leer();}catch(_){roto=true;}
 async function cargar(){
   if(roto) throw {code:"unavailable"};
-  if(datos) return;
-  const n={rutinas:{},entrenos:{},ejercicios:{},app:{}};guardar(n);datos=n;
+  const n=datos||{rutinas:{},entrenos:{},ejercicios:{},app:{}};
+  const vacia=!Object.keys(n.rutinas||{}).length&&!Object.keys(n.entrenos||{}).length;
+  const r=vacia&&!localStorage.getItem("entrenos.enlace")?enlace():null;
+  if(datos&&!r) return;
+  const m=r?{...n,rutinas:r}:n;guardar(m);datos=m;
+  if(r) localStorage.setItem("entrenos.enlace","1");
 }
 let listo=null;const abrir=()=>listo||(listo=cargar().catch(e=>{listo=null;throw e;}));
 async function cambiar(p,v){
@@ -53,6 +57,18 @@ function revisar(t){
       if(!obj(v)||!/^[\w-]{1,100}$/.test(id)||id==="__proto__") return null;
       const x=LIMPIA[c](v,id);if(x) o[c][id]=x;}}
   return o;
+}
+/* rutinas que vienen en el propio enlace, para la primera vez: #r=Nombre!ejercicio.series.min.max.descanso!…~Otra rutina!…
+   Lo que va detrás de # no sale del móvil. Solo se usan si la app está vacía, y pasan por la misma revisión que una copia. */
+function enlace(){
+  const m=/^#r=([\w.~!%,-]{1,4000})$/.exec(location.hash);if(!m) return null;
+  try{
+    const rutinas={};
+    m[1].split("~").slice(0,20).forEach((x,i)=>{const [n,...e]=x.split("!");if(!n||!e.length) return;
+      rutinas["r"+(i+1)]={nombre:decodeURIComponent(n),orden:i,ejercicios:e.slice(0,40).map(q=>{const [ej,series,min,max,desc]=q.split(".");return {ej,series:+series,min:+min,max:+max,desc:+desc};})};});
+    const o=revisar(JSON.stringify({app:"entrenos",datos:{rutinas}}));
+    return o&&Object.keys(o.rutinas).length?o.rutinas:null;
+  }catch(_){return null;}
 }
 /* ---------- copias cifradas: la clave sale de la contraseña (PBKDF2) y cifra con AES-GCM ---------- */
 const VUELTAS=600000;
